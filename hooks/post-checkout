@@ -1,0 +1,210 @@
+#!/bin/bash
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/plugin.bash
+. "${DIR}/../lib/plugin.bash"
+
+# This hook runs *after* the checkout phase, so it composes with a plugin that
+# replaces Buildkite's git checkout entirely (runreal/perforce). It never runs a
+# checkout of its own into the workspace root, never deletes untracked files and
+# never leaves a .git behind at the checkout path, so an existing Perforce
+# workspace sharing that directory is left alone.
+
+REPOSITORY="$(plugin_read_config REPOSITORY)"
+[[ -n "${REPOSITORY}" ]] || die "'repository' is required"
+
+REF="$(plugin_read_config REF main)"
+TOKEN_ENV="$(plugin_read_config TOKEN_ENV GITHUB_ACCESS_TOKEN)"
+PIN="$(plugin_read_config PIN true)"
+METADATA_KEY="$(plugin_read_config METADATA_KEY runreal-checkout-revision)"
+
+# --- Resolve and sanity check the workspace -------------------------------
+
+CHECKOUT_PATH="${BUILDKITE_BUILD_CHECKOUT_PATH:-}"
+[[ -n "${CHECKOUT_PATH}" ]] || die "BUILDKITE_BUILD_CHECKOUT_PATH is not set"
+[[ -d "${CHECKOUT_PATH}" ]] || die "checkout path does not exist: ${CHECKOUT_PATH}"
+CHECKOUT_PATH="$(abs_path "${CHECKOUT_PATH}")" || die "cannot resolve checkout path"
+# Refuse to operate on a filesystem root, which would put every guard below at
+# the mercy of a misconfigured agent.
+[[ "${CHECKOUT_PATH}" != "/" && "${#CHECKOUT_PATH}" -gt 3 ]] || die "refusing to operate on ${CHECKOUT_PATH}"
+
+# --- Locate the object cache, which must live outside the workspace -------
+
+CACHE_ROOT="$(plugin_read_config CACHE_DIR "${CHECKOUT_PATH}/../.runreal-checkout-cache")"
+mkdir -p "${CACHE_ROOT}"
+CACHE_ROOT="$(abs_path "${CACHE_ROOT}")" || die "cannot resolve cache dir"
+if path_is_within "${CACHE_ROOT}" "${CHECKOUT_PATH}"; then
+  die "cache_dir must live outside the checkout path (got ${CACHE_ROOT})"
+fi
+
+# One git dir per (repository, checkout path) pair. Agents that run more than one
+# pipeline share a cache root, and a shared index across work trees would have
+# them delete each other's files.
+repo_slug="$(printf '%s' "${REPOSITORY}" | sed -e 's#.*[/:]##' -e 's#\.git$##')"
+cache_key="$(printf '%s' "${REPOSITORY}|${CHECKOUT_PATH}" | shasum | awk '{print $1}' | cut -c1-12)"
+GIT_DIR_PATH="${CACHE_ROOT}/${repo_slug}-${cache_key}.git"
+
+git_cache() {
+  git --git-dir="${GIT_DIR_PATH}" "$@"
+}
+
+git_worktree() {
+  git --git-dir="${GIT_DIR_PATH}" --work-tree="${CHECKOUT_PATH}" "$@"
+}
+
+# --- Serialise concurrent jobs sharing this cache -------------------------
+
+LOCK_DIR="${GIT_DIR_PATH}.lock"
+lock_acquired=""
+cleanup() {
+  [[ -n "${lock_acquired}" ]] && rmdir "${LOCK_DIR}" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+waited=0
+until mkdir "${LOCK_DIR}" 2>/dev/null; do
+  if [[ "${waited}" -ge 300 ]]; then
+    die "timed out waiting for ${LOCK_DIR}; remove it if no other job is running"
+  fi
+  sleep 2
+  waited=$((waited + 2))
+done
+lock_acquired="yes"
+
+# --- Build the fetch URL ---------------------------------------------------
+
+FETCH_URL="${REPOSITORY}"
+token="${!TOKEN_ENV:-}"
+if [[ -n "${token}" && "${REPOSITORY}" == https://* ]]; then
+  FETCH_URL="https://x-access-token:${token}@${REPOSITORY#https://}"
+fi
+# The token is never persisted: no remote is configured in the cache repo, the
+# URL is passed per invocation and only the redacted form is ever printed.
+
+echo "--- :git: Syncing pipeline files from $(redact_url "${REPOSITORY}")"
+
+if [[ ! -d "${GIT_DIR_PATH}" ]]; then
+  git init --bare -q "${GIT_DIR_PATH}"
+fi
+# An external work tree requires a non-bare git dir.
+git_cache config core.bare false
+git_cache config advice.detachedHead false
+
+# --- Resolve the revision --------------------------------------------------
+
+resolve_remote_sha() {
+  local url="$1" ref="$2" line
+  for candidate in "${ref}" "refs/heads/${ref}" "refs/tags/${ref}"; do
+    line="$(git ls-remote "${url}" "${candidate}" 2>/dev/null | head -n 1 || true)"
+    if [[ -n "${line}" ]]; then
+      printf '%s\n' "${line}" | awk '{print $1}'
+      return 0
+    fi
+  done
+  return 1
+}
+
+SHA=""
+if [[ "${REF}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+  SHA="${REF}"
+  log "Ref is an explicit commit: ${SHA}"
+elif [[ "${PIN}" == "true" ]] && metadata_exists "${METADATA_KEY}"; then
+  SHA="$(metadata_get "${METADATA_KEY}")"
+  log "Reusing revision pinned for this build: ${SHA}"
+else
+  SHA="$(resolve_remote_sha "${FETCH_URL}" "${REF}")" ||
+    die "could not resolve '${REF}' in $(redact_url "${REPOSITORY}")"
+  log "Resolved ${REF} to ${SHA}"
+  if [[ "${PIN}" == "true" ]]; then
+    if ! metadata_exists "${METADATA_KEY}"; then
+      metadata_set "${METADATA_KEY}" "${SHA}" || true
+    fi
+    # Re-read so every job converges on whichever value actually landed.
+    if metadata_exists "${METADATA_KEY}"; then
+      pinned="$(metadata_get "${METADATA_KEY}")"
+      if [[ -n "${pinned}" && "${pinned}" != "${SHA}" ]]; then
+        log "Build is pinned to ${pinned}, using that instead"
+        SHA="${pinned}"
+      fi
+    fi
+  fi
+fi
+
+[[ "${SHA}" =~ ^[0-9a-fA-F]{40}$ ]] || die "resolved revision is not a commit sha: ${SHA}"
+
+# --- Fetch ------------------------------------------------------------------
+
+if ! git_cache cat-file -e "${SHA}^{commit}" 2>/dev/null; then
+  log "Fetching ${SHA}"
+  git_cache fetch --no-tags --quiet --depth 1 "${FETCH_URL}" "${SHA}" 2>/dev/null ||
+    git_cache fetch --no-tags --quiet "${FETCH_URL}" "+refs/heads/*:refs/remotes/origin/*" ||
+    die "failed to fetch from $(redact_url "${REPOSITORY}")"
+fi
+git_cache cat-file -e "${SHA}^{commit}" 2>/dev/null ||
+  die "${SHA} is not present after fetching $(redact_url "${REPOSITORY}")"
+
+# --- Guard the Perforce workspace ------------------------------------------
+
+# If the pipeline files repo ever tracked the directory the Perforce client is
+# rooted in, `checkout -f` would overwrite or delete synced depot files. Refuse
+# rather than damage a workspace that can take hours to repopulate.
+P4_SUBDIR="${BUILDKITE_PLUGIN_PERFORCE_SUBDIR_ROOT:-}"
+if [[ -n "${P4_SUBDIR}" ]]; then
+  P4_SUBDIR="${P4_SUBDIR%/}"
+  # Collect into a variable rather than piping into `grep -q`: an early-exiting
+  # grep SIGPIPEs the producer, and `pipefail` would turn a match into a failed
+  # pipeline, quietly skipping the guard.
+  tracked_in_tree="$(git_cache ls-tree -r --name-only "${SHA}" | grep "^${P4_SUBDIR}/" || true)"
+  if [[ -n "${tracked_in_tree}" ]]; then
+    die "${REF} tracks files under '${P4_SUBDIR}/', which is the Perforce client root"
+  fi
+  tracked_in_index="$(git_cache ls-files | grep "^${P4_SUBDIR}/" || true)"
+  if [[ -n "${tracked_in_index}" ]]; then
+    die "cache index tracks files under '${P4_SUBDIR}/', which is the Perforce client root"
+  fi
+fi
+
+# --- Materialise ------------------------------------------------------------
+
+# A .git at the workspace root is a hazard independent of this plugin: should a
+# step ever lose the plugin that replaces Buildkite's checkout, the built-in one
+# would find that repo and `git clean -ffxdq` the Perforce workspace away. Note
+# whether one is already there so the check afterwards only blames this hook for
+# a .git it actually created.
+had_git_at_root=""
+if [[ -e "${CHECKOUT_PATH}/.git" ]]; then
+  had_git_at_root="yes"
+fi
+
+# An optional sparse set keeps unrelated repo content out of the workspace while
+# still letting checkout remove files that were deleted upstream.
+sparse_file="${GIT_DIR_PATH}/info/sparse-checkout"
+mkdir -p "${GIT_DIR_PATH}/info"
+sparse_patterns="$(plugin_read_list PATHS)"
+if [[ -n "${sparse_patterns}" ]]; then
+  git_cache config core.sparseCheckout true
+  printf '%s\n' "${sparse_patterns}" > "${sparse_file}"
+  log "Limiting checkout to:"
+  printf '%s\n' "${sparse_patterns}" | sed 's/^/  /' 
+else
+  git_cache config core.sparseCheckout false
+  rm -f "${sparse_file}"
+fi
+
+# `checkout -f` writes tracked files and removes files that this cache previously
+# wrote and the new tree no longer has. Untracked content in the work tree - the
+# Perforce workspace, build output, agent scratch - is never considered.
+git_worktree checkout -f "${SHA}" --
+
+if [[ -z "${had_git_at_root}" && -e "${CHECKOUT_PATH}/.git" ]]; then
+  die "a .git was created at ${CHECKOUT_PATH}; refusing to leave the workspace in that state"
+fi
+if [[ -n "${had_git_at_root}" ]]; then
+  echo "^^^ +++"
+  echo "⚠️  ${CHECKOUT_PATH}/.git already exists and was not created by this plugin." >&2
+  echo "    A step that runs Buildkite's built-in checkout would clean this workspace," >&2
+  echo "    deleting the Perforce tree. Remove it once no build depends on it." >&2
+fi
+
+log "Pipeline files synced to ${SHA}"

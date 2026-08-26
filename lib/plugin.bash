@@ -1,62 +1,80 @@
 #!/bin/bash
-set -euo pipefail
+# Helpers shared by the runreal-checkout hooks.
+# Kept bash 3.2 compatible so the hooks can be exercised on macOS as well as the
+# Git for Windows bash the build agents run.
 
-PLUGIN_PREFIX="GIT_SSH_CHECKOUT"
+PLUGIN_PREFIX="RUNREAL_CHECKOUT"
 
-# Reads either a value or a list from the given env prefix
-function prefix_read_list() {
-  local prefix="$1"
-  local parameter="${prefix}_0"
-
-  if [ -n "${!parameter:-}" ]; then
-    local i=0
-    local parameter="${prefix}_${i}"
-    while [ -n "${!parameter:-}" ]; do
-      echo "${!parameter}"
-      i=$((i+1))
-      parameter="${prefix}_${i}"
-    done
-  elif [ -n "${!prefix:-}" ]; then
-    echo "${!prefix}"
-  fi
-}
-
-# Reads either a value or a list from plugin config
-function plugin_read_list() {
-  prefix_read_list "BUILDKITE_PLUGIN_${PLUGIN_PREFIX}_${1}"
-}
-
-
-# Reads either a value or a list from plugin config into a global result array
-# Returns success if values were read
-function prefix_read_list_into_result() {
-  local prefix="$1"
-  local parameter="${prefix}_0"
-  result=()
-
-  if [ -n "${!parameter:-}" ]; then
-    local i=0
-    local parameter="${prefix}_${i}"
-    while [ -n "${!parameter:-}" ]; do
-      result+=("${!parameter}")
-      i=$((i+1))
-      parameter="${prefix}_${i}"
-    done
-  elif [ -n "${!prefix:-}" ]; then
-    result+=("${!prefix}")
-  fi
-
-  [ ${#result[@]} -gt 0 ] || return 1
-}
-
-# Reads either a value or a list from plugin config
-function plugin_read_list_into_result() {
-  prefix_read_list_into_result "BUILDKITE_PLUGIN_${PLUGIN_PREFIX}_${1}"
-}
-
-# Reads a single value
-function plugin_read_config() {
+# Reads a single plugin config value, falling back to the supplied default.
+plugin_read_config() {
   local var="BUILDKITE_PLUGIN_${PLUGIN_PREFIX}_${1}"
   local default="${2:-}"
   echo "${!var:-$default}"
-}s
+}
+
+# Reads a plugin config value that may be either a scalar or a list, emitting
+# one entry per line. Buildkite flattens lists into VAR_0, VAR_1, ...
+plugin_read_list() {
+  local prefix="BUILDKITE_PLUGIN_${PLUGIN_PREFIX}_${1}"
+  local indexed="${prefix}_0"
+
+  if [[ -n "${!indexed:-}" ]]; then
+    local i=0
+    local key="${prefix}_${i}"
+    while [[ -n "${!key:-}" ]]; do
+      printf '%s\n' "${!key}"
+      i=$((i + 1))
+      key="${prefix}_${i}"
+    done
+  elif [[ -n "${!prefix:-}" ]]; then
+    printf '%s\n' "${!prefix}"
+  fi
+}
+
+die() {
+  echo "🚨 runreal-checkout: $*" >&2
+  exit 1
+}
+
+log() {
+  echo "$*"
+}
+
+# Resolve a path to an absolute, symlink-free form. The directory must exist.
+abs_path() {
+  (cd "$1" >/dev/null 2>&1 && pwd) || return 1
+}
+
+# True when $1 is $2 or lives underneath it.
+path_is_within() {
+  local candidate="${1%/}/"
+  local parent="${2%/}/"
+  case "$candidate" in
+    "$parent"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Strips any embedded credentials so URLs are safe to print.
+redact_url() {
+  printf '%s\n' "$1" | sed -E 's#(https?://)[^/@]*@#\1#'
+}
+
+buildkite_available() {
+  [[ -n "${BUILDKITE_AGENT_ACCESS_TOKEN:-}" ]] && command -v buildkite-agent >/dev/null 2>&1
+}
+
+metadata_get() {
+  buildkite_available || return 1
+  buildkite-agent meta-data get "$1" 2>/dev/null
+}
+
+metadata_exists() {
+  buildkite_available || return 1
+  buildkite-agent meta-data exists "$1" >/dev/null 2>&1
+}
+
+metadata_set() {
+  buildkite_available || return 1
+  buildkite-agent meta-data set "$1" "$2" >/dev/null 2>&1
+}

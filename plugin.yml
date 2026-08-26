@@ -1,15 +1,31 @@
-name: runreal
-description: Download runreal and makes available to environment
+name: runreal-checkout
+description: Sync pipeline files from a git repository into the workspace after checkout, without disturbing a Perforce workspace.
 author: https://github.com/runreal
-requirements: []
+requirements:
+  - git
 configuration:
   properties:
-    version:
+    repository:
       type: string
-      default: latest
-    from_source:
+      description: HTTPS or SSH git URL of the pipeline files repository.
+    ref:
+      type: string
+      description: Branch, tag or 40-character commit SHA to sync. Defaults to main.
+    paths:
+      type: [string, array]
+      description: Optional subset of paths to materialise, as sparse-checkout patterns.
+    cache_dir:
+      type: string
+      description: Directory holding the git object cache. Must be outside the checkout path.
+    token_env:
+      type: string
+      description: Name of the env var holding a token for HTTPS auth. Defaults to GITHUB_ACCESS_TOKEN.
+    pin:
       type: boolean
-      default: false
-    from_ref:
+      description: Resolve the ref once and pin it for every job in the build via meta-data. Defaults to true.
+    metadata_key:
       type: string
-  additionalProperties: true
+      description: Meta-data key used to pin the revision. Defaults to runreal-checkout-revision.
+  required:
+    - repository
+  additionalProperties: false
